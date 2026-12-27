@@ -1,0 +1,12 @@
+[package]
+name = "sensitivity-uq"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT"
+description = "Sobol + Morris global sensitivity analysis with bootstrap CIs (SALib/Dakota capability in Rust)"
+repository = "https://github.com/SuperInstance/sensitivity-uq"
+keywords = ["mathematics", "certificates"]
+categories = ["science", "mathematics"]
+
+[dependencies]
