@@ -7,7 +7,37 @@
 //! Deterministic seeded sampling (identical numbers on x86_64/aarch64),
 //! zero dependencies. Validated against the Ishigami function, whose
 //! Sobol indices are known analytically.
+//!
+//! # Reading the numbers
+//!
+//! * [`SobolResult::diagnostics`] reports violations of the Sobol order
+//!   bounds (`S_i <= ST_i`, `sum(S_i) <= 1`, `S_i >= 0`). A violation is
+//!   usually a sign that the sample is too small for the decomposition, not
+//!   that the model is wrong.
+//! * [`sobol_with_ci`] and [`morris_with_ci`] return bootstrap percentile
+//!   intervals for the first-order *and* the total-order indices (and for
+//!   Morris). Every interval is built from [`BOOTSTRAP_RESAMPLES`] resamples,
+//!   so it is coarse: a half-width comparable to the gaps being ranked means
+//!   the data does not resolve the ranking.
+
 #![allow(clippy::needless_range_loop)] // index loops mirror the maths
+
+use std::cmp::Ordering;
+
+/// Bootstrap resamples behind every confidence interval in this crate.
+///
+/// The intervals are percentile intervals over that many resamples, so the
+/// 2.5% / 97.5% order statistics are coarse: with 100 resamples the half-width
+/// moves in steps of the resample spread and should be read as a rough scale,
+/// not as a precise standard error.
+pub const BOOTSTRAP_RESAMPLES: usize = 100;
+
+/// Tolerance used by [`SobolResult::diagnostics`] for the order-bound checks.
+///
+/// Essentially exact: any violation of the order bounds is reported, however
+/// small. See [`SobolResult::diagnostics_with_tolerance`] for a caller-chosen
+/// tolerance.
+pub const DIAGNOSTIC_TOLERANCE: f64 = 1e-9;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
@@ -44,6 +74,63 @@ fn sample(rng: &mut Rng, bounds: &[(f64, f64)]) -> Vec<f64> {
         .collect()
 }
 
+/// Bootstrap percentile interval for one index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfidenceInterval {
+    /// Lower percentile of the bootstrap distribution (2.5%).
+    pub low: f64,
+    /// Upper percentile of the bootstrap distribution (97.5%).
+    pub high: f64,
+    /// Half-width of the percentile interval, `(high - low) / 2`.
+    pub half_width: f64,
+}
+
+/// Order-bound violations found in a Sobol estimate.
+///
+/// A correct variance decomposition satisfies `S_i <= ST_i` for every input,
+/// `sum(S_i) <= 1` and `S_i >= 0`. Violations are a property of the
+/// *estimate*: they say the sample does not support the decomposition at the
+/// size used, not that the model is wrong.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SobolDiagnostics {
+    /// Inputs whose first-order estimate is negative.
+    pub negative_first_order: Vec<usize>,
+    /// Inputs whose total-order estimate is below their first-order estimate.
+    pub total_below_first_order: Vec<usize>,
+    /// Inputs whose first-order estimate exceeds one.
+    pub first_order_above_one: Vec<usize>,
+    /// Inputs whose total-order estimate exceeds one.
+    pub total_order_above_one: Vec<usize>,
+    /// Inputs carrying a non-finite estimate.
+    pub non_finite: Vec<usize>,
+    /// True when the first-order estimates sum to more than one.
+    pub first_order_sum_exceeds_one: bool,
+    /// True when the total-order estimates sum to less than one.
+    ///
+    /// Advisory, not a contradiction: it says the estimate leaves part of the
+    /// variance unexplained, which is common at small `n`.
+    pub total_order_sum_below_one: bool,
+    /// Sum of the first-order estimates.
+    pub first_order_sum: f64,
+    /// Sum of the total-order estimates.
+    pub total_order_sum: f64,
+}
+
+impl SobolDiagnostics {
+    /// True when no order-bound violation was found.
+    ///
+    /// `total_order_sum_below_one` is advisory and does not make the estimate
+    /// unclean.
+    pub fn is_clean(&self) -> bool {
+        self.negative_first_order.is_empty()
+            && self.total_below_first_order.is_empty()
+            && self.first_order_above_one.is_empty()
+            && self.total_order_above_one.is_empty()
+            && self.non_finite.is_empty()
+            && !self.first_order_sum_exceeds_one
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SobolResult {
     pub first_order: Vec<f64>,
@@ -54,14 +141,120 @@ pub struct SobolResult {
     pub evaluations: usize,
 }
 
+impl SobolResult {
+    /// Check the estimate against the Sobol order bounds.
+    ///
+    /// The check is exact up to [`DIAGNOSTIC_TOLERANCE`]: every violation is
+    /// reported, however small. Sampling noise alone can produce a violation
+    /// at finite `n` — an input whose true share is zero is estimated as a
+    /// small negative number, and an input without interactions has
+    /// `ST_i == S_i` in truth, so the sign of the difference is decided by
+    /// noise. Use [`SobolResult::diagnostics_with_tolerance`] to filter at a
+    /// tolerance of your own (the bootstrap half-width is a natural choice);
+    /// what survives that filter is not resolved at this sample size.
+    pub fn diagnostics(&self) -> SobolDiagnostics {
+        self.diagnostics_with_tolerance(DIAGNOSTIC_TOLERANCE)
+    }
+
+    /// Like [`SobolResult::diagnostics`], with a caller-chosen tolerance.
+    pub fn diagnostics_with_tolerance(&self, tol: f64) -> SobolDiagnostics {
+        let mut diag = SobolDiagnostics::default();
+        let d = self.first_order.len().max(self.total_order.len());
+        for i in 0..d {
+            let s = self.first_order.get(i).copied().unwrap_or(f64::NAN);
+            let t = self.total_order.get(i).copied().unwrap_or(f64::NAN);
+            if !s.is_finite() || !t.is_finite() {
+                diag.non_finite.push(i);
+                continue;
+            }
+            if s < -tol {
+                diag.negative_first_order.push(i);
+            }
+            if s > 1.0 + tol {
+                diag.first_order_above_one.push(i);
+            }
+            if t > 1.0 + tol {
+                diag.total_order_above_one.push(i);
+            }
+            if t < s - tol {
+                diag.total_below_first_order.push(i);
+            }
+        }
+        diag.first_order_sum = self.first_order.iter().sum();
+        diag.total_order_sum = self.total_order.iter().sum();
+        diag.first_order_sum_exceeds_one = diag.first_order_sum > 1.0 + tol;
+        diag.total_order_sum_below_one = diag.total_order_sum < 1.0 - tol;
+        diag
+    }
+}
+
+/// Sobol indices with bootstrap intervals for both index orders.
+///
+/// `result` is the ordinary [`SobolResult`]; `first_ci` and `total_ci` add
+/// the percentile bounds the half-widths are derived from.
+#[derive(Clone, Debug)]
+pub struct SobolCi {
+    /// The point estimates, as returned by [`sobol`].
+    pub result: SobolResult,
+    /// Percentile intervals for the first-order estimates.
+    pub first_ci: Vec<ConfidenceInterval>,
+    /// Percentile intervals for the total-order estimates.
+    pub total_ci: Vec<ConfidenceInterval>,
+}
+
+impl SobolCi {
+    /// Order-bound diagnostics for the underlying estimates.
+    pub fn diagnostics(&self) -> SobolDiagnostics {
+        self.result.diagnostics()
+    }
+
+    /// Order-bound diagnostics with a caller-chosen tolerance.
+    pub fn diagnostics_with_tolerance(&self, tol: f64) -> SobolDiagnostics {
+        self.result.diagnostics_with_tolerance(tol)
+    }
+}
+
+/// Percentile interval over `samples`, using the crate's fixed resample count.
+fn percentile_interval(samples: &mut [f64]) -> ConfidenceInterval {
+    // A NaN sample (degenerate resample) must not panic the sort.
+    samples.sort_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Equal));
+    let low = samples[(0.025 * BOOTSTRAP_RESAMPLES as f64) as usize];
+    let high = samples[(0.975 * BOOTSTRAP_RESAMPLES as f64) as usize - 1];
+    ConfidenceInterval {
+        low,
+        high,
+        half_width: (high - low) / 2.0,
+    }
+}
+
 /// Sobol indices via Saltelli's scheme: `n` base samples, cost `n*(d+2)`
 /// evaluations. Estimators: Saltelli 2010 first-order, Jansen total-order.
+///
+/// The returned `first_ci_half` holds the bootstrap 95% half-widths of the
+/// first-order estimates, over [`BOOTSTRAP_RESAMPLES`] resamples of the base
+/// rows. Use [`sobol_with_ci`] for the total-order intervals and for the
+/// percentile bounds, and [`SobolResult::diagnostics`] to check the estimate
+/// against the Sobol order bounds.
 pub fn sobol<F: Fn(&[f64]) -> f64>(
     f: F,
     bounds: &[(f64, f64)],
     n: usize,
     seed: u64,
 ) -> Result<SobolResult, Error> {
+    Ok(sobol_with_ci(f, bounds, n, seed)?.result)
+}
+
+/// Like [`sobol`], with bootstrap percentile intervals for the first-order and
+/// the total-order indices.
+///
+/// Both orders are estimated from the same resampled rows, so the two
+/// intervals are directly comparable.
+pub fn sobol_with_ci<F: Fn(&[f64]) -> f64>(
+    f: F,
+    bounds: &[(f64, f64)],
+    n: usize,
+    seed: u64,
+) -> Result<SobolCi, Error> {
     let d = bounds.len();
     if d == 0
         || bounds
@@ -120,34 +313,41 @@ pub fn sobol<F: Fn(&[f64]) -> f64>(
         return Err(Error::ZeroVariance);
     }
 
-    // Bootstrap CI half-widths (deterministic resampling of rows).
+    // Bootstrap CI half-widths (deterministic resampling of rows). Both index
+    // orders are collected from the same resamples.
     let mut boot_rng = Rng(seed ^ 0xE703_7ED1_A0B4_28DB);
-    let boots = 100;
-    let mut samples: Vec<Vec<f64>> = vec![Vec::new(); d];
-    for _ in 0..boots {
+    let mut first_samples: Vec<Vec<f64>> = vec![Vec::new(); d];
+    let mut total_samples: Vec<Vec<f64>> = vec![Vec::new(); d];
+    for _ in 0..BOOTSTRAP_RESAMPLES {
         let idx: Vec<usize> = (0..n)
             .map(|_| (boot_rng.next() % n as u64) as usize)
             .collect();
-        let (fo, _, _) = estimate(&idx);
+        let (fo, to, _) = estimate(&idx);
         for i in 0..d {
-            samples[i].push(fo[i]);
+            first_samples[i].push(fo[i]);
+            total_samples[i].push(to[i]);
         }
     }
-    let first_ci_half = samples
-        .iter()
-        .map(|s| {
-            let mut s = s.clone();
-            s.sort_by(|x, y| x.partial_cmp(y).unwrap());
-            (s[(0.975 * boots as f64) as usize - 1] - s[(0.025 * boots as f64) as usize]) / 2.0
-        })
+    let first_ci: Vec<ConfidenceInterval> = first_samples
+        .iter_mut()
+        .map(|s| percentile_interval(s))
         .collect();
+    let total_ci: Vec<ConfidenceInterval> = total_samples
+        .iter_mut()
+        .map(|s| percentile_interval(s))
+        .collect();
+    let first_ci_half = first_ci.iter().map(|ci| ci.half_width).collect();
 
-    Ok(SobolResult {
-        first_order,
-        total_order,
-        first_ci_half,
-        variance,
-        evaluations: n * (d + 2),
+    Ok(SobolCi {
+        result: SobolResult {
+            first_order,
+            total_order,
+            first_ci_half,
+            variance,
+            evaluations: n * (d + 2),
+        },
+        first_ci,
+        total_ci,
     })
 }
 
@@ -160,6 +360,18 @@ pub struct MorrisResult {
     pub evaluations: usize,
 }
 
+/// Morris screening with bootstrap percentile intervals for `mu_star` and
+/// `sigma`.
+#[derive(Clone, Debug)]
+pub struct MorrisCi {
+    /// The point estimates, as returned by [`morris`].
+    pub result: MorrisResult,
+    /// Percentile intervals for the mean absolute elementary effects.
+    pub mu_star_ci: Vec<ConfidenceInterval>,
+    /// Percentile intervals for the elementary-effect standard deviations.
+    pub sigma_ci: Vec<ConfidenceInterval>,
+}
+
 /// Morris screening: `trajectories` random one-at-a-time paths on a
 /// `levels`-grid. Cheap; ranks inputs, does not decompose variance.
 pub fn morris<F: Fn(&[f64]) -> f64>(
@@ -169,6 +381,18 @@ pub fn morris<F: Fn(&[f64]) -> f64>(
     levels: usize,
     seed: u64,
 ) -> Result<MorrisResult, Error> {
+    Ok(morris_with_ci(f, bounds, trajectories, levels, seed)?.result)
+}
+
+/// Like [`morris`], with bootstrap percentile intervals for `mu_star` and
+/// `sigma`, resampling whole trajectories.
+pub fn morris_with_ci<F: Fn(&[f64]) -> f64>(
+    f: F,
+    bounds: &[(f64, f64)],
+    trajectories: usize,
+    levels: usize,
+    seed: u64,
+) -> Result<MorrisCi, Error> {
     let d = bounds.len();
     if d == 0
         || bounds
@@ -183,7 +407,6 @@ pub fn morris<F: Fn(&[f64]) -> f64>(
     }
     let mut rng = Rng(seed ^ 0x8EBC_6AF0_9C88_C6E3);
     let delta = 1.0 / (levels - 1) as f64; // in unit-cube coordinates
-    let mut effects: Vec<Vec<f64>> = vec![Vec::new(); d];
     let mut evaluations = 0;
     let to_real = |u: &[f64]| -> Vec<f64> {
         u.iter()
@@ -191,6 +414,10 @@ pub fn morris<F: Fn(&[f64]) -> f64>(
             .map(|(x, &(lo, hi))| lo + x * (hi - lo))
             .collect()
     };
+    // Effects are kept per trajectory so the bootstrap can resample whole
+    // trajectories; flattening in trajectory order reproduces the plain
+    // per-input effect list exactly.
+    let mut traj_effects: Vec<Vec<Vec<f64>>> = Vec::with_capacity(trajectories);
     for _ in 0..trajectories {
         // base point on grid, leaving room for +delta
         let mut u: Vec<f64> = (0..d)
@@ -203,14 +430,24 @@ pub fn morris<F: Fn(&[f64]) -> f64>(
         }
         let mut y = f(&to_real(&u));
         evaluations += 1;
+        let mut per_input: Vec<Vec<f64>> = vec![Vec::new(); d];
         for &i in &order {
             u[i] += delta;
             let y2 = f(&to_real(&u));
             evaluations += 1;
-            effects[i].push((y2 - y) / delta);
+            per_input[i].push((y2 - y) / delta);
             y = y2;
         }
+        traj_effects.push(per_input);
     }
+    let effects: Vec<Vec<f64>> = (0..d)
+        .map(|i| {
+            traj_effects
+                .iter()
+                .flat_map(|t| t[i].iter().copied())
+                .collect::<Vec<f64>>()
+        })
+        .collect();
     let mu_star = effects
         .iter()
         .map(|e| e.iter().map(|v| v.abs()).sum::<f64>() / e.len() as f64)
@@ -222,10 +459,44 @@ pub fn morris<F: Fn(&[f64]) -> f64>(
             (e.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / e.len() as f64).sqrt()
         })
         .collect();
-    Ok(MorrisResult {
-        mu_star,
-        sigma,
-        evaluations,
+
+    // Bootstrap over whole trajectories.
+    let mut boot_rng = Rng(seed ^ 0x51_7C_C1_B7_27_22_0A_95);
+    let mut mu_samples: Vec<Vec<f64>> = vec![Vec::new(); d];
+    let mut sigma_samples: Vec<Vec<f64>> = vec![Vec::new(); d];
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        let idx: Vec<usize> = (0..trajectories)
+            .map(|_| (boot_rng.next() % trajectories as u64) as usize)
+            .collect();
+        for i in 0..d {
+            let vals: Vec<f64> = idx
+                .iter()
+                .flat_map(|&t| traj_effects[t][i].iter().copied())
+                .collect();
+            let m = vals.len() as f64;
+            mu_samples[i].push(vals.iter().map(|v| v.abs()).sum::<f64>() / m);
+            let mean = vals.iter().sum::<f64>() / m;
+            sigma_samples[i]
+                .push((vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / m).sqrt());
+        }
+    }
+    let mu_star_ci: Vec<ConfidenceInterval> = mu_samples
+        .iter_mut()
+        .map(|s| percentile_interval(s))
+        .collect();
+    let sigma_ci: Vec<ConfidenceInterval> = sigma_samples
+        .iter_mut()
+        .map(|s| percentile_interval(s))
+        .collect();
+
+    Ok(MorrisCi {
+        result: MorrisResult {
+            mu_star,
+            sigma,
+            evaluations,
+        },
+        mu_star_ci,
+        sigma_ci,
     })
 }
 

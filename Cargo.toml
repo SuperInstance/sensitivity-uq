@@ -6,6 +6,8 @@ rust-version = "1.70"
 license = "MIT"
 description = "Sobol + Morris global sensitivity analysis with bootstrap CIs (SALib/Dakota capability in Rust)"
 repository = "https://github.com/SuperInstance/sensitivity-uq"
+documentation = "https://docs.rs/sensitivity-uq"
+homepage = "https://crates.io/crates/sensitivity-uq"
 keywords = ["mathematics", "certificates"]
 categories = ["science", "mathematics"]
 
