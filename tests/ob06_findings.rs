@@ -217,8 +217,8 @@ fn ob06_f9_readme_and_manifest_metadata_are_current() {
         "manifest has no documentation link"
     );
     assert!(
-        manifest.contains("version = \"0.1.2\""),
-        "manifest version is not 0.1.2"
+        manifest.contains("version = \"0.1.3\""),
+        "manifest version is not 0.1.3"
     );
 
     let readme = include_str!("../README.md");
